@@ -31,7 +31,7 @@ export interface User {
   id: number
   username: string
   display_name: string
-  role: 'admin' | 'operator' | 'viewer'
+  role: 'super_admin' | 'admin' | 'operator' | 'viewer'
   workspace_id: number
   tenant_id: number
   provider?: 'local' | 'google' | 'proxy'
@@ -61,7 +61,7 @@ interface SessionQueryRow {
   id: number
   username: string
   display_name: string
-  role: 'admin' | 'operator' | 'viewer'
+  role: 'super_admin' | 'admin' | 'operator' | 'viewer'
   provider: 'local' | 'google' | null
   email: string | null
   avatar_url: string | null
@@ -78,7 +78,7 @@ interface UserQueryRow {
   id: number
   username: string
   display_name: string
-  role: 'admin' | 'operator' | 'viewer'
+  role: 'super_admin' | 'admin' | 'operator' | 'viewer'
   provider: 'local' | 'google' | null
   email: string | null
   avatar_url: string | null
@@ -382,7 +382,7 @@ function resolveOrProvisionProxyUser(username: string): User | null {
 
     // Auto-provision if MC_PROXY_AUTH_DEFAULT_ROLE is configured
     const defaultRole = (process.env.MC_PROXY_AUTH_DEFAULT_ROLE || '').trim()
-    if (!defaultRole || !(['viewer', 'operator', 'admin'] as const).includes(defaultRole as User['role'])) {
+    if (!defaultRole || !(['viewer', 'operator', 'admin', 'super_admin'] as const).includes(defaultRole as User['role'])) {
       return null
     }
 
@@ -423,13 +423,26 @@ export function getUserFromRequest(request: Request): User | null {
   const configuredApiKey = resolveActiveApiKey()
 
   if (configuredApiKey && apiKey && safeCompare(apiKey, configuredApiKey)) {
+    // The global API key is scoped to the default workspace/tenant only.
+    // If the request targets a specific workspace via X-Workspace-Id header,
+    // the key must match that workspace's default context.
+    const requestedWorkspaceId = (() => {
+      const hdr = (request.headers.get('x-workspace-id') || '').trim()
+      const n = parseInt(hdr, 10)
+      return Number.isInteger(n) && n > 0 ? n : null
+    })()
+    const defaultCtx = getDefaultWorkspaceContext()
+    // If a non-default workspace is requested, deny — the global key only owns its own workspace
+    if (requestedWorkspaceId !== null && requestedWorkspaceId !== defaultCtx.workspaceId) {
+      return null
+    }
     return {
       id: 0,
       username: 'api',
       display_name: 'API Access',
       role: 'admin',
-      workspace_id: getDefaultWorkspaceContext().workspaceId,
-      tenant_id: getDefaultWorkspaceContext().tenantId,
+      workspace_id: defaultCtx.workspaceId,
+      tenant_id: defaultCtx.tenantId,
       created_at: 0,
       updated_at: 0,
       last_login_at: null,
@@ -556,7 +569,7 @@ function deriveRoleFromScopes(scopes: Set<string>): User['role'] {
  * Role hierarchy levels for access control.
  * viewer < operator < admin
  */
-const ROLE_LEVELS: Record<string, number> = { viewer: 0, operator: 1, admin: 2 }
+const ROLE_LEVELS: Record<string, number> = { viewer: 0, operator: 1, admin: 2, super_admin: 3 }
 
 /**
  * Check if a user meets the minimum role requirement.
@@ -575,4 +588,69 @@ export function requireRole(
   }
   return { user }
 }
+
+/**
+ * Require super_admin role. Only super_admin users can access OS-level operations
+ * (tenant provisioning, OS user management, system-level access).
+ * Regular admins are explicitly excluded even though admin < super_admin in hierarchy.
+ */
+export function requireSuperAdmin(
+  request: Request
+): { user: User; error?: never; status?: never } | { user?: never; error: string; status: 401 | 403 } {
+  const user = getUserFromRequest(request)
+  if (!user) {
+    return { error: 'Authentication required', status: 401 }
+  }
+  if (user.role !== 'super_admin') {
+    return { error: 'Requires super_admin role', status: 403 }
+  }
+  return { user }
+}
+
+// ---------------------------------------------------------------------------
+// CSRF double-submit cookie helpers
+// ---------------------------------------------------------------------------
+
+const CSRF_COOKIE_NAME = 'mc-csrf'
+const CSRF_HEADER_NAME = 'x-csrf-token'
+const CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+/**
+ * Generate a new CSRF token (32 random bytes, hex-encoded).
+ */
+export function generateCsrfToken(): string {
+  return randomBytes(32).toString('hex')
+}
+
+/**
+ * Validate CSRF token for a mutating request.
+ * Reads token from cookie and compares to X-CSRF-Token header using constant-time compare.
+ * Returns true for safe methods (GET/HEAD/OPTIONS) automatically.
+ *
+ * TODO: Wire this into mutating API routes and add cookie-setting to the auth/session flow.
+ * Currently the middleware provides origin-header CSRF protection. This double-submit cookie
+ * layer is implemented but not yet active — call validateCsrfToken() in route handlers
+ * and set the CSRF_COOKIE_NAME cookie on login/session creation to activate it.
+ *
+ * Usage in API routes:
+ *   if (!validateCsrfToken(request)) return NextResponse.json({ error: 'CSRF token invalid' }, { status: 403 })
+ */
+export function validateCsrfToken(request: Request): boolean {
+  const method = (request as any).method?.toUpperCase?.() || 'GET'
+  if (CSRF_SAFE_METHODS.has(method)) return true
+
+  const cookieHeader = (request as any).headers?.get?.('cookie') || ''
+  const cookieToken = cookieHeader
+    .split(';')
+    .map((c: string) => c.trim())
+    .find((c: string) => c.startsWith(`${CSRF_COOKIE_NAME}=`))
+    ?.slice(CSRF_COOKIE_NAME.length + 1) || ''
+
+  const headerToken = ((request as any).headers?.get?.(CSRF_HEADER_NAME) || '').trim()
+
+  if (!cookieToken || !headerToken) return false
+  return safeCompare(cookieToken, headerToken)
+}
+
+export { CSRF_COOKIE_NAME, CSRF_HEADER_NAME }
 

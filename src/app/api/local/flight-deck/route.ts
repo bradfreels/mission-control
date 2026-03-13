@@ -1,13 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { existsSync, statSync } from 'node:fs'
+import os from 'node:os'
 import { requireRole } from '@/lib/auth'
 import { runCommand } from '@/lib/command'
 
 const DEFAULT_DOWNLOAD_URL = 'https://flightdeck.example.com/download'
-const DEFAULT_INSTALL_PATHS = [
-  '/Applications/Flight Deck.app',
-  '/Applications/Flight Desk.app',
-]
+
+function getDefaultInstallPaths(): string[] {
+  const platform = os.platform()
+  if (platform === 'darwin') {
+    return [
+      '/Applications/Flight Deck.app',
+      '/Applications/Flight Desk.app',
+    ]
+  }
+  if (platform === 'linux') {
+    return [
+      '/opt/flight-deck',
+      '/usr/local/lib/flight-deck',
+      '/usr/share/flight-deck',
+    ]
+  }
+  return []
+}
 
 function getConfiguredFlightDeckPath(): string | null {
   const fromEnv = String(process.env.FLIGHT_DECK_PATH || '').trim()
@@ -37,7 +52,7 @@ function isInstalled(targetPath: string): boolean {
 function resolveFlightDeckInstallPath(): string | null {
   const configured = getConfiguredFlightDeckPath()
   if (configured && isInstalled(configured)) return configured
-  for (const candidate of DEFAULT_INSTALL_PATHS) {
+  for (const candidate of getDefaultInstallPaths()) {
     if (isInstalled(candidate)) return candidate
   }
   return configured
@@ -96,12 +111,25 @@ export async function POST(request: NextRequest) {
   if (session) launchUrl.searchParams.set('session', session)
 
   try {
-    // Launch the native app directly; pass deep-link as payload.
-    await runCommand('open', ['-a', installPath!, launchUrl.toString()], { timeoutMs: 10_000 })
+    const platform = os.platform()
+    if (platform === 'darwin') {
+      // macOS: use open -a to launch native app
+      await runCommand('open', ['-a', installPath!, launchUrl.toString()], { timeoutMs: 10_000 })
+    } else if (platform === 'linux') {
+      // Linux: try xdg-open for registered URL handlers
+      await runCommand('xdg-open', [launchUrl.toString()], { timeoutMs: 10_000 })
+    } else {
+      throw new Error(`App launch not supported on platform: ${platform}. Use MC_FLIGHT_DECK_LAUNCH_URL to set a custom URL.`)
+    }
   } catch (error: any) {
     try {
       // Fallback for apps registered as URL handlers.
-      await runCommand('open', [launchUrl.toString()], { timeoutMs: 10_000 })
+      const platform = os.platform()
+      if (platform === 'darwin') {
+        await runCommand('open', [launchUrl.toString()], { timeoutMs: 10_000 })
+      } else {
+        await runCommand('xdg-open', [launchUrl.toString()], { timeoutMs: 10_000 })
+      }
     } catch (fallbackError: any) {
       return NextResponse.json({
         installed: true,

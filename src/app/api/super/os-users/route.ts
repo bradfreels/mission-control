@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { requireRole, getUserFromRequest } from '@/lib/auth'
+import { requireSuperAdmin, getUserFromRequest } from '@/lib/auth'
 import { getDatabase, logAuditEvent } from '@/lib/db'
 import { logger } from '@/lib/logger'
 
@@ -217,7 +217,7 @@ function discoverOsUsers(): OsUser[] {
  * Users already linked to a tenant have linked_tenant_id set.
  */
 export async function GET(request: NextRequest) {
-  const auth = requireRole(request, 'admin')
+  const auth = requireSuperAdmin(request)
   if ('error' in auth) return NextResponse.json({ error: auth.error }, { status: auth.status })
 
   const users = discoverOsUsers()
@@ -252,7 +252,7 @@ export async function GET(request: NextRequest) {
  * Body: { username, display_name, password?, gateway_mode?: boolean, gateway_port?, owner_gateway? }
  */
 export async function POST(request: NextRequest) {
-  const auth = requireRole(request, 'admin')
+  const auth = requireSuperAdmin(request)
   if ('error' in auth) return NextResponse.json({ error: auth.error }, { status: auth.status })
 
   const currentUser = getUserFromRequest(request)
